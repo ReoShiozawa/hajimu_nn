@@ -5,6 +5,8 @@
 #include <set>
 #ifdef __APPLE__
 #include <Accelerate/Accelerate.h>
+#elif defined(_WIN32) && __has_include(<openblas/cblas.h>)
+#include <openblas/cblas.h>
 #else
 #include <cblas.h>
 #endif

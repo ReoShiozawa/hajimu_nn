@@ -1,14 +1,16 @@
 {
   "schema_version": 2,
   "name": "hajimu_nn",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "多層ニューラルネットワークの学習・評価・保存",
   "author": "Reo Shiozawa",
   "license": "MIT",
   "language": "C++17",
   "entry": "hajimu_nn.hjp",
   "platforms": [
-    "macos"
+    "macos",
+    "linux",
+    "windows"
   ],
   "dependencies": {},
   "build": "make"

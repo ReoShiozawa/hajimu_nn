@@ -2,7 +2,7 @@
 
 ## 公式パッケージの導入
 
-v0.1.0 は macOS arm64 向けです。はじむ v1.6.0 で検証しています。
+v0.1.1 の対象は macOS arm64、Linux x64（Ubuntu 24.04）、Windows x64（MSYS2 UCRT64）です。はじむ v1.6.0 を使用します。
 新しいプロジェクトでは最初に `nihongo pkg init` を実行します。
 
 ```sh
@@ -14,7 +14,7 @@ nihongo pkg add hajimu_nn
 
 数値表を使う分類と単一目的変数の回帰。CPU上の全結合ネットワークを、はじむから学習・評価・保存できます。Python実行環境は不要です。
 
-macOS arm64、Xcode Command Line Tools、はじむ v1.6.0。ここで `make`、
+macOS は Xcode Command Line Tools と Accelerate、Ubuntu は libopenblas-dev、Windows は MSYS2 UCRT64 の openblas を使用します。ビルド済み版にも Linux は libopenblas0、Windows は openblas が必要です。ここで `make`、
 `../../../jp/nihongo examples/quickstart.jp` の順に実行します。XORの結果は [0,1,1,0]。
 回帰テストは `make test HAJIMU=/path/to/nihongo`（Python 3が必要）。MIT。
 
@@ -28,6 +28,10 @@ NN["解放"](m)
 ```
 
 ## データの扱い
+
+Linux のビルドは libopenblas-dev、配布物の実行は libopenblas0 が必要です。
+Windowsでは MSYS2 UCRT64 の mingw-w64-ucrt-x86_64-openblas を使用し、
+ucrt64/bin を PATH に追加してください。macOS はシステムの Accelerate を使用します。
 
 X は行が標本の二次元数値配列または行列、y は一次元配列または数値ベクトル。すべて有限値。
 入力は20万行、4096列、計400万セルまで。単一モデルは重み・バイアス合計100万個まで。クラスは数値2〜512種類。
