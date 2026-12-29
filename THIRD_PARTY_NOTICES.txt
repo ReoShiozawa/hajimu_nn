@@ -1,0 +1,3 @@
+The macOS build links Apple Accelerate (system framework, not bundled).
+The optional non-Apple build links system OpenBLAS (not bundled).
+ONNX export writes the IR directly; no runtime or generated protobuf code is linked.
