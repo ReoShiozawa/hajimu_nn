@@ -2,6 +2,7 @@
 #include "numeric.hpp"
 #include <random>
 #include <numeric>
+#include <optional>
 #include <set>
 #ifdef __APPLE__
 #include <Accelerate/Accelerate.h>
@@ -43,14 +44,18 @@ static Matrix readMatrix(const Value& v,int width=0){
     for(int i=0;i<n;++i) result.push_back(readVec(at(v,i),width));
     return result;
 }
-static Value arrayOf(const Vec& values){
+static Value arrayOf(const Vec& values,bool indices=false){
     auto out=hajimu_array();
-    for(double x:values) hajimu_array_push(&out,hajimu_number(x));
+    for(double x:values){
+        auto value=hajimu_number(x);
+        value.is_integer=indices;
+        hajimu_array_push(&out,value);
+    }
     return out;
 }
-static Value rowsOf(const Matrix& rows){
+static Value rowsOf(const Matrix& rows,bool indices=false){
     auto out=hajimu_array();
-    for(auto& row:rows) hajimu_array_push(&out,arrayOf(row));
+    for(auto& row:rows) hajimu_array_push(&out,arrayOf(row,indices));
     return out;
 }
 
@@ -58,7 +63,10 @@ struct Options{
     int epochs=100,batch=32,seed=42,patience=10;
     double rate=0.003,l2=0.0001;
     vector<int> hidden{32,16};
+    bool balanced=false,checkpoint=false;
+    Vec classWeights;
     bool relu=true;
+    Options()=default;
     explicit Options(const Value& settings){
         set<string> seen;
         for(int i=0;i<len(settings);++i){
@@ -71,6 +79,20 @@ struct Options{
                 hidden.clear();
                 for(int j=0;j<len(v);++j) hidden.push_back(integer(at(v,j),1,2048));
                 key="hidden";
+            }else if(key=="checkpoint" || key=="再開可能"){
+                check(v.type==VALUE_BOOL,"再開可能には真偽値を指定してください");
+                checkpoint=v.boolean; key="checkpoint";
+            }else if(key=="class_weight" || key=="クラス重み"){
+                if(v.type==VALUE_STRING){
+                    check(str(v)=="balanced","クラス重みは balanced または正数の列です");
+                    balanced=true;
+                }else{
+                    int n=vectorLength(v);
+                    check(n>=2 && n<=512,"クラスごとに重みを指定してください");
+                    classWeights=readVec(v,n);
+                    for(double w:classWeights) check(w>0,"重みは正数です");
+                }
+                key="class_weight";
             }else if(key=="epochs" || key=="反復数"){ epochs=integer(v,1,10000); key="epochs"; }
             else if(key=="batch" || key=="バッチ"){ batch=integer(v,1,512); key="batch"; }
             else if(key=="seed" || key=="乱数種"){ seed=integer(v); key="seed"; }
@@ -116,7 +138,28 @@ static pair<double,double> moments(const Vec& x){
     double sd=sqrt(finiteValue(q)/n);
     return {finiteValue(mean),sd>0?sd:1};
 }
+// 生の訓練表は保存しない。行順や内容の取り違えを検出するための照合値で、
+// 改ざん検知や匿名化のためのものではない。
+static uint64_t dataId(const Matrix& x,const Vec& y){
+    uint64_t id=14695981039346656037ULL;
+    auto add=[&](double value){
+        uint64_t bits;
+        static_assert(sizeof(bits)==sizeof(value));
+        memcpy(&bits,&value,sizeof(value));
+        for(int j=0;j<8;++j){id=(id^(bits&255))*1099511628211ULL;bits>>=8;}
+    };
+    for(auto& row:x) for(double v:row) add(v);
+    for(double v:y) add(v);
+    return id;
+}
+struct TrainingState{
+    int rows=0;
+    uint64_t id=0;
+    Options opt;
+    vector<Adam> optim;
+};
 struct Network{
+    optional<TrainingState> training;
     bool relu=true;
     Vec centers,scales,labels;
     double intercept=0,spread=1;
@@ -150,7 +193,7 @@ struct Network{
         for(double& v:y) v=labels.empty()?finiteValue((v-intercept)/spread):classId(v);
     }
     Matrix forward(const Matrix& x,const vector<int>& order,int start,int n,
-                   const Vec* targets=nullptr,double* loss=nullptr) const{
+                   const Vec* targets=nullptr,double* loss=nullptr,const Vec* weights=nullptr) const{
         Matrix a(layers.size()+1);
         a[0].reserve(n*width());
         for(int i=0;i<n;++i){
@@ -174,7 +217,7 @@ struct Network{
                     // 確率が0に丸められても損失を過小評価しないよう変換前の値を使う。
                     double gap=targets?peak-p[int((*targets)[order[start+i]])]:0;
                     for(int j=0;j<l.out;++j) sum+=(p[j]=exp(p[j]-peak));
-                    if(loss) *loss+=gap+log(sum);
+                    if(loss) *loss+=(gap+log(sum))*(weights?(*weights)[order[start+i]]:1);
                     for(int j=0;j<l.out;++j) p[j]/=sum;
                 }
             }
@@ -204,11 +247,11 @@ struct Network{
         }
     }
     double epoch(const Matrix& x,const Vec& y,const vector<int>& order,const Options& opt,
-                 vector<Adam>* optim,int& step){
+                 vector<Adam>* optim,int& step,const Vec* weights=nullptr){
         double loss=0;
         for(int i=0;i<int(y.size());i+=opt.batch){
             int n=min(opt.batch,int(y.size())-i);
-            auto a=forward(x,order,i,n,&y,&loss);
+            auto a=forward(x,order,i,n,&y,&loss,weights);
             Vec delta=a.back();
             for(int j=0;j<n;++j){
                 double target=y[order[i+j]];
@@ -219,13 +262,63 @@ struct Network{
                 }else{
                     int idx=j*outputs()+int(target);
                     delta[idx]-=1;
+                    if(weights){
+                        double weight=(*weights)[order[i+j]];
+                        for(int k=0;k<outputs();++k) delta[j*outputs()+k]*=weight;
+                    }
                 }
             }
             if(optim) update(a,std::move(delta),n,*optim,opt,++step);
         }
         return finiteValue(loss/y.size());
     }
+    Vec trainingWeights(const Vec& y,const Options& opt) const {
+        // 訓練集合だけで平均重みを1にする。バッチごとの正規化では単一クラスの
+        // バッチで重みが消える。検証損失と評価は元の分布のままとする。
+        Vec weights;
+        if(opt.balanced || !opt.classWeights.empty()){
+            check(!labels.empty(),"クラス重みは分類学習専用です");
+            check(opt.balanced || opt.classWeights.size()==labels.size(),"クラス数と重みの数が異なります");
+            Vec counts(outputs());
+            for(double label:y) ++counts[int(label)];
+            check(*min_element(counts.begin(),counts.end())>0,"訓練に必要なクラスがありません");
+            Vec relative=opt.classWeights;
+            if(opt.balanced){
+                for(double count:counts) relative.push_back(1/count);
+            }
+            const double largest=*max_element(relative.begin(),relative.end());
+            for(double& w:relative) w/=largest;
+            double total=inner_product(counts.begin(),counts.end(),relative.begin(),0.);
+            for(double label:y){
+                double w=relative[int(label)]*y.size()/total;
+                check(w>0,"クラス重みの比率が大きすぎます");
+                weights.push_back(w);
+            }
+        }
+        return weights;
+    }
+    void continueFit(Matrix& x,Vec& y,int epochs){
+        check(training.has_value(),"再開可能なモデルが必要です");
+        auto& state=*training;
+        const auto& opt=state.opt;
+        check(state.rows==int(y.size()) && state.id==dataId(x,y),"訓練データの内容または行順が異なります");
+        check(best<=10000-epochs,"累積反復数は10000までです");
+        normalize(x); encode(y);
+        Vec weights=trainingWeights(y,opt);
+        vector<int> order(x.size());
+        int step=best*((state.rows+opt.batch-1)/opt.batch);
+        // 反復番号ごとに順序を再構築し、乱数器の内部表現をファイルに依存させない。
+        for(int i=0;i<epochs;++i){
+            seed_seq seed{opt.seed,best};
+            mt19937 rng(seed);
+            iota(order.begin(),order.end(),0);
+            shuffle(order.begin(),order.end(),rng);
+            double loss=epoch(x,y,order,opt,&state.optim,step,weights.empty()?nullptr:&weights);
+            history.push_back({double(++best),loss});
+        }
+    }
     void fit(Matrix& x,Vec& y,Matrix& validation,Vec& vy,bool classifier,const Options& opt){
+        check(!opt.checkpoint || vy.empty(),"再開可能な学習と検証による早期終了は同時に使えません");
         relu=opt.relu;
         Vec col(x.size());
         for(size_t j=0;j<x.front().size();++j){
@@ -238,7 +331,6 @@ struct Network{
             check(classes.size()>=2 && classes.size()<=512,"クラス数は2〜512です");
             labels.assign(classes.begin(),classes.end());
         }else tie(intercept,spread)=moments(y);
-        normalize(x); normalize(validation); encode(y); encode(vy);
         build(opt.hidden);
         mt19937 rng(opt.seed);
         vector<Adam> optim;
@@ -247,6 +339,13 @@ struct Network{
             for(int j=0;j<l.bias();++j) l.w[j]=random(rng);
             optim.emplace_back(l.w.size());
         }
+        if(opt.checkpoint){
+            training.emplace(TrainingState{int(y.size()),dataId(x,y),opt,std::move(optim)});
+            continueFit(x,y,opt.epochs);
+            return;
+        }
+        normalize(x); normalize(validation); encode(y); encode(vy);
+        Vec weights=trainingWeights(y,opt);
         vector<int> order(x.size()),validOrder(vy.size());
         iota(order.begin(),order.end(),0);iota(validOrder.begin(),validOrder.end(),0);
         double minimum=numeric_limits<double>::infinity();
@@ -254,7 +353,7 @@ struct Network{
         int step=0;
         for(int e=1;e<=opt.epochs;++e){
             shuffle(order.begin(),order.end(),rng);
-            double trainLoss=epoch(x,y,order,opt,&optim,step);
+            double trainLoss=epoch(x,y,order,opt,&optim,step,weights.empty()?nullptr:&weights);
             history.push_back({double(e),trainLoss});
             if(vy.empty()){ best=e; continue; }
             double valLoss=epoch(validation,vy,validOrder,opt,nullptr,step);
